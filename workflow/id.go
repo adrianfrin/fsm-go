@@ -3,16 +3,36 @@ package workflow
 import (
 	"crypto/rand"
 	"encoding/hex"
-	"time"
+	"strconv"
+	"sync/atomic"
 )
 
-// NewID 生成带前缀的本地唯一 ID，避免核心包依赖具体数据库自增策略。
-func NewID(prefix string) string {
-	var b [8]byte
-	if _, err := rand.Read(b[:]); err != nil {
-		return prefix + "-" + time.Now().UTC().Format("20060102150405.000000000")
+var (
+	idProcessPrefix string
+	idCounter       atomic.Uint64
+)
+
+func init() {
+	var b [4]byte
+	if _, err := rand.Read(b[:]); err == nil {
+		idProcessPrefix = hex.EncodeToString(b[:])
+	} else {
+		idProcessPrefix = "00000000"
 	}
-	return prefix + "-" + hex.EncodeToString(b[:])
+}
+
+// NewID 生成带前缀的本地唯一 ID，使用启动随机前缀 + 原子递增计数器避免每次调用系统级 CSPRNG。
+func NewID(prefix string) string {
+	seq := idCounter.Add(1)
+	var buf [48]byte
+	n := copy(buf[:], prefix)
+	buf[n] = '-'
+	n++
+	n += copy(buf[n:], idProcessPrefix)
+	buf[n] = '-'
+	n++
+	res := strconv.AppendUint(buf[:n], seq, 36)
+	return string(res)
 }
 
 func history(input HistoryInput) ExecutionHistory {
@@ -24,8 +44,8 @@ func history(input HistoryInput) ExecutionHistory {
 }
 
 func cloneMap(in map[string]any) map[string]any {
-	if in == nil {
-		return map[string]any{}
+	if len(in) == 0 {
+		return nil
 	}
 	out := make(map[string]any, len(in))
 	for k, v := range in {

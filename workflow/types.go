@@ -9,7 +9,6 @@ type InstanceStatus string
 const (
 	InstanceRunning   InstanceStatus = "running"
 	InstanceCompleted InstanceStatus = "completed"
-	InstanceFailed    InstanceStatus = "failed"
 )
 
 // TaskStatus 表示一次任务执行记录的生命周期。
@@ -32,7 +31,6 @@ type HistoryType string
 const (
 	HistoryWorkflowStarted   HistoryType = "workflow_started"
 	HistoryWorkflowCompleted HistoryType = "workflow_completed"
-	HistoryWorkflowFailed    HistoryType = "workflow_failed"
 	HistorySignalReceived    HistoryType = "signal_received"
 	HistoryStateChanged      HistoryType = "state_changed"
 	HistoryTaskScheduled     HistoryType = "task_scheduled"
@@ -42,7 +40,6 @@ const (
 	HistoryTaskFailed        HistoryType = "task_failed"
 	HistoryTaskTimedOut      HistoryType = "task_timed_out"
 	HistoryCompensation      HistoryType = "compensation_scheduled"
-	HistoryOutboxAppended    HistoryType = "outbox_appended"
 )
 
 // WorkflowDefinition 是一类流程的定义。状态只表达流程所处阶段，任务负责真正执行工作。
@@ -138,16 +135,6 @@ type TaskExecution struct {
 	UpdatedAt   time.Time
 }
 
-// WorkflowEvent 是进入流程运行时的事件。
-type WorkflowEvent struct {
-	ID             string
-	InstanceID     string
-	Name           string
-	IdempotencyKey string
-	Payload        map[string]any
-	CreatedAt      time.Time
-}
-
 // ExecutionHistory 是可展示、可恢复排查的执行时间线。
 type ExecutionHistory struct {
 	ID         string
@@ -175,13 +162,21 @@ type OutboxMessage struct {
 	UpdatedAt time.Time
 }
 
+// IdempotencyRecord 描述与实例变更原子提交的幂等记录。
+type IdempotencyRecord struct {
+	Scope    string
+	Key      string
+	ResultID string
+}
+
 // CreateInstanceRequest 把创建实例时需要原子写入的内容聚合成一个对象。
 // 这样后续增加审计、Outbox 或索引字段时，不会破坏 Store 接口的参数顺序。
 type CreateInstanceRequest struct {
-	Instance WorkflowInstance
-	History  []ExecutionHistory
-	Tasks    []TaskExecution
-	Outbox   []OutboxMessage
+	Instance    WorkflowInstance
+	History     []ExecutionHistory
+	Tasks       []TaskExecution
+	Outbox      []OutboxMessage
+	Idempotency *IdempotencyRecord
 }
 
 // UpdateInstanceRequest 表示一次实例推进需要原子提交的全部变更。
@@ -191,6 +186,8 @@ type UpdateInstanceRequest struct {
 	History          []ExecutionHistory
 	Tasks            []TaskExecution
 	Outbox           []OutboxMessage
+	CompletedTask    *TaskExecution
+	Idempotency      *IdempotencyRecord
 }
 
 // CompleteTaskRequest 表示一次任务结束需要原子提交的全部变更。

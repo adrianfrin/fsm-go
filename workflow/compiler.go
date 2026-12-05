@@ -7,6 +7,11 @@ import (
 	"gopkg.in/yaml.v3"
 )
 
+type transitionKey struct {
+	state string
+	event string
+}
+
 // Machine 是编译后的流程模型。运行时只读取 Machine，不再解释原始 YAML。
 type Machine struct {
 	Name        string
@@ -16,6 +21,7 @@ type Machine struct {
 	Events      map[string]EventDefinition
 	Tasks       map[string]TaskDefinition
 	Transitions map[string]Transition
+	transitions map[transitionKey]Transition
 }
 
 // LoadYAML 读取 workflow-go 的 YAML 定义。
@@ -39,10 +45,11 @@ func Compile(def *WorkflowDefinition) (*Machine, error) {
 		Name:        def.Name,
 		Version:     def.Version,
 		Initial:     def.Initial,
-		States:      map[string]StateDefinition{},
-		Events:      map[string]EventDefinition{},
-		Tasks:       map[string]TaskDefinition{},
-		Transitions: map[string]Transition{},
+		States:      make(map[string]StateDefinition, len(def.States)),
+		Events:      make(map[string]EventDefinition, len(def.Events)),
+		Tasks:       make(map[string]TaskDefinition, len(def.Tasks)),
+		Transitions: make(map[string]Transition, len(def.Transitions)),
+		transitions: make(map[transitionKey]Transition, len(def.Transitions)),
 	}
 	for _, state := range def.States {
 		if state.Name == "" {
@@ -81,6 +88,9 @@ func Compile(def *WorkflowDefinition) (*Machine, error) {
 		m.Tasks[task.Name] = task
 	}
 	for _, state := range m.States {
+		if state.Terminal && len(state.OnEnter) > 0 {
+			return nil, ErrInvalidDefinition{Message: fmt.Sprintf("terminal state %s cannot declare on_enter tasks", state.Name)}
+		}
 		for _, taskName := range state.OnEnter {
 			if _, ok := m.Tasks[taskName]; !ok {
 				return nil, ErrInvalidDefinition{Message: fmt.Sprintf("state %s references unknown task %s", state.Name, taskName)}
@@ -108,8 +118,12 @@ func Compile(def *WorkflowDefinition) (*Machine, error) {
 		if transition.Name == "" || transition.From == "" || transition.Event == "" || transition.To == "" {
 			return nil, ErrInvalidDefinition{Message: "transition name, from, event and to are required"}
 		}
-		if _, ok := m.States[transition.From]; !ok {
+		fromState, ok := m.States[transition.From]
+		if !ok {
 			return nil, ErrInvalidDefinition{Message: "transition from state not found: " + transition.From}
+		}
+		if fromState.Terminal {
+			return nil, ErrInvalidDefinition{Message: "terminal state cannot have outgoing transitions: " + transition.From}
 		}
 		if _, ok := m.States[transition.To]; !ok {
 			return nil, ErrInvalidDefinition{Message: "transition to state not found: " + transition.To}
@@ -117,15 +131,12 @@ func Compile(def *WorkflowDefinition) (*Machine, error) {
 		if _, ok := m.Events[transition.Event]; !ok {
 			return nil, ErrInvalidDefinition{Message: "transition event not found: " + transition.Event}
 		}
-		key := transitionKey(transition.From, transition.Event)
-		if _, exists := m.Transitions[key]; exists {
-			return nil, ErrInvalidDefinition{Message: "duplicate transition for " + key}
+		tKey := transitionKey{state: transition.From, event: transition.Event}
+		if _, exists := m.transitions[tKey]; exists {
+			return nil, ErrInvalidDefinition{Message: fmt.Sprintf("duplicate transition for %s:%s", transition.From, transition.Event)}
 		}
-		m.Transitions[key] = transition
+		m.transitions[tKey] = transition
+		m.Transitions[transition.From+":"+transition.Event] = transition
 	}
 	return m, nil
-}
-
-func transitionKey(state string, event string) string {
-	return state + ":" + event
 }

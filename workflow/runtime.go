@@ -4,17 +4,29 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
+	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
+
+type machineKey struct {
+	name    string
+	version string
+}
+
+type runtimeRegistry struct {
+	machines map[machineKey]*Machine
+	handlers map[string]TaskHandler
+}
 
 // Runtime 是 workflow-go 的统一入口，负责状态推进、任务调度、历史记录和恢复执行。
 type Runtime struct {
 	store    Store
 	clock    Clock
-	mu       sync.RWMutex
-	machines map[string]*Machine
-	handlers map[string]TaskHandler
+	regMu    sync.Mutex
+	registry atomic.Pointer[runtimeRegistry]
 }
 
 // Clock 让测试可以稳定控制时间，生产默认使用系统时间。
@@ -29,11 +41,13 @@ func (systemClock) Now() time.Time { return time.Now().UTC() }
 // NewRuntime 创建运行时。store 是唯一必需依赖，数据库和消息队列都通过接口进入。
 func NewRuntime(store Store, opts ...RuntimeOption) *Runtime {
 	r := &Runtime{
-		store:    store,
-		clock:    systemClock{},
-		machines: map[string]*Machine{},
-		handlers: map[string]TaskHandler{},
+		store: store,
+		clock: systemClock{},
 	}
+	r.registry.Store(&runtimeRegistry{
+		machines: map[machineKey]*Machine{},
+		handlers: map[string]TaskHandler{},
+	})
 	for _, opt := range opts {
 		opt(r)
 	}
@@ -54,16 +68,40 @@ func WithClock(clock Clock) RuntimeOption {
 
 // RegisterMachine 注册编译后的流程定义。
 func (r *Runtime) RegisterMachine(machine *Machine) {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	r.machines[machineKey(machine.Name, machine.Version)] = machine
+	r.regMu.Lock()
+	defer r.regMu.Unlock()
+	cur := r.registry.Load()
+	nextMachines := maps.Clone(cur.machines)
+	nextMachines[machineKey{name: machine.Name, version: machine.Version}] = machine
+	r.registry.Store(&runtimeRegistry{
+		machines: nextMachines,
+		handlers: cur.handlers,
+	})
 }
 
 // RegisterTask 注册任务处理器。任务定义中的 handler 必须能在这里找到。
 func (r *Runtime) RegisterTask(name string, handler TaskHandler) {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	r.handlers[name] = handler
+	r.regMu.Lock()
+	defer r.regMu.Unlock()
+	cur := r.registry.Load()
+	nextHandlers := maps.Clone(cur.handlers)
+	nextHandlers[name] = handler
+	r.registry.Store(&runtimeRegistry{
+		machines: cur.machines,
+		handlers: nextHandlers,
+	})
+}
+
+func encodeIdempotencyValue(op, event, instanceID string) string {
+	return op + "\x00" + event + "\x00" + instanceID
+}
+
+func decodeIdempotencyValue(raw string) (op, event, instanceID string, structured bool) {
+	parts := strings.SplitN(raw, "\x00", 3)
+	if len(parts) != 3 {
+		return "", "", raw, false
+	}
+	return parts[0], parts[1], parts[2], true
 }
 
 // StartWorkflow 创建流程实例并调度初始状态的入口任务。
@@ -76,31 +114,64 @@ func (r *Runtime) StartWorkflow(ctx context.Context, opts StartOptions) (*Workfl
 		opts.InstanceID = NewID("wf")
 	}
 	if opts.IdempotencyKey != "" {
-		if id, ok, err := r.store.GetIdempotency(ctx, opts.Workflow, opts.IdempotencyKey); err != nil {
+		if raw, ok, err := r.store.GetIdempotency(ctx, opts.Workflow, opts.IdempotencyKey); err != nil {
 			return nil, err
 		} else if ok {
+			op, _, id, structured := decodeIdempotencyValue(raw)
+			if structured && op != "start" {
+				return nil, ErrIdempotentConflict{Key: opts.IdempotencyKey}
+			}
 			return r.store.GetInstance(ctx, id)
 		}
 	}
 	now := r.clock.Now()
+	initialState := machine.States[machine.Initial]
+	status := InstanceRunning
+	var finishedAt time.Time
+	if initialState.Terminal {
+		status = InstanceCompleted
+		finishedAt = now
+	}
 	instance := WorkflowInstance{
 		ID: opts.InstanceID, Workflow: opts.Workflow, Version: opts.Version,
-		State: machine.Initial, Status: InstanceRunning, Data: cloneMap(opts.Data),
-		StartedAt: now, UpdatedAt: now,
+		State: machine.Initial, Status: status, Data: cloneMap(opts.Data),
+		StartedAt: now, UpdatedAt: now, FinishedAt: finishedAt,
 	}
-	history := []ExecutionHistory{history(HistoryInput{InstanceID: instance.ID, Type: HistoryWorkflowStarted, Message: "流程已启动", State: machine.Initial, Payload: cloneMap(opts.Data), CreatedAt: now})}
-	tasks, h := r.scheduleStateTasks(machine, instance, now)
-	history = append(history, h...)
+	histories := make([]ExecutionHistory, 0, 1+len(initialState.OnEnter))
+	histories = append(histories, history(HistoryInput{
+		InstanceID: instance.ID, Type: HistoryWorkflowStarted, Message: "流程已启动",
+		State: machine.Initial, Payload: opts.Data, CreatedAt: now,
+	}))
+	var tasks []TaskExecution
+	if status == InstanceCompleted {
+		histories = append(histories, history(HistoryInput{
+			InstanceID: instance.ID, Type: HistoryWorkflowCompleted, Message: "流程已完成",
+			State: machine.Initial, CreatedAt: now,
+		}))
+	} else {
+		var h []ExecutionHistory
+		tasks, h = r.scheduleStateTasks(machine, instance, now)
+		histories = append(histories, h...)
+	}
+	var idem *IdempotencyRecord
 	if opts.IdempotencyKey != "" {
-		ok, err := r.store.RecordIdempotency(ctx, opts.Workflow, opts.IdempotencyKey, instance.ID)
-		if err != nil {
-			return nil, err
-		}
-		if !ok {
-			return nil, ErrIdempotentConflict{Key: opts.IdempotencyKey}
+		idem = &IdempotencyRecord{
+			Scope:    opts.Workflow,
+			Key:      opts.IdempotencyKey,
+			ResultID: encodeIdempotencyValue("start", "", instance.ID),
 		}
 	}
-	if err := r.store.CreateInstance(ctx, CreateInstanceRequest{Instance: instance, History: history, Tasks: tasks}); err != nil {
+	if err := r.store.CreateInstance(ctx, CreateInstanceRequest{
+		Instance: instance, History: histories, Tasks: tasks, Idempotency: idem,
+	}); err != nil {
+		if errors.As(err, &ErrIdempotentConflict{}) && opts.IdempotencyKey != "" {
+			if raw, ok, getErr := r.store.GetIdempotency(ctx, opts.Workflow, opts.IdempotencyKey); getErr == nil && ok {
+				op, _, id, structured := decodeIdempotencyValue(raw)
+				if !structured || op == "start" {
+					return r.store.GetInstance(ctx, id)
+				}
+			}
+		}
 		return nil, err
 	}
 	return &instance, nil
@@ -113,10 +184,11 @@ func (r *Runtime) SignalWorkflow(ctx context.Context, opts SignalOptions) (*Work
 		return nil, err
 	}
 	if opts.IdempotencyKey != "" {
-		if id, ok, err := r.store.GetIdempotency(ctx, instance.Workflow, opts.IdempotencyKey); err != nil {
+		if raw, ok, err := r.store.GetIdempotency(ctx, instance.Workflow, opts.IdempotencyKey); err != nil {
 			return nil, err
 		} else if ok {
-			if id != opts.InstanceID {
+			op, event, id, structured := decodeIdempotencyValue(raw)
+			if id != opts.InstanceID || (structured && (op != "signal" || event != opts.Event)) {
 				return nil, ErrIdempotentConflict{Key: opts.IdempotencyKey}
 			}
 			return instance, nil
@@ -130,16 +202,17 @@ func (r *Runtime) SignalWorkflow(ctx context.Context, opts SignalOptions) (*Work
 	if err != nil {
 		return nil, err
 	}
+	var idem *IdempotencyRecord
 	if opts.IdempotencyKey != "" {
-		ok, err := r.store.RecordIdempotency(ctx, instance.Workflow, opts.IdempotencyKey, instance.ID)
-		if err != nil {
-			return nil, err
-		}
-		if !ok {
-			return nil, ErrIdempotentConflict{Key: opts.IdempotencyKey}
+		idem = &IdempotencyRecord{
+			Scope:    instance.Workflow,
+			Key:      opts.IdempotencyKey,
+			ResultID: encodeIdempotencyValue("signal", opts.Event, instance.ID),
 		}
 	}
-	if err := r.store.UpdateInstance(ctx, UpdateInstanceRequest{Instance: next, ExpectedRevision: instance.Revision, History: histories, Tasks: tasks}); err != nil {
+	if err := r.store.UpdateInstance(ctx, UpdateInstanceRequest{
+		Instance: next, ExpectedRevision: instance.Revision, History: histories, Tasks: tasks, Idempotency: idem,
+	}); err != nil {
 		return nil, err
 	}
 	return &next, nil
@@ -195,6 +268,14 @@ func (r *Runtime) ListHistory(ctx context.Context, instanceID string) ([]Executi
 	return r.store.ListHistory(ctx, instanceID)
 }
 
+func isCompensationTask(task TaskExecution) bool {
+	if task.Input == nil {
+		return false
+	}
+	v, ok := task.Input["__compensation"].(bool)
+	return ok && v
+}
+
 func (r *Runtime) runTask(ctx context.Context, task TaskExecution, now time.Time) (TaskStatus, error) {
 	instance, err := r.store.GetInstance(ctx, task.InstanceID)
 	if err != nil {
@@ -208,6 +289,16 @@ func (r *Runtime) runTask(ctx context.Context, task TaskExecution, now time.Time
 	if !ok {
 		return "", ErrNotFound{Resource: "task", ID: task.Task}
 	}
+	if instance.Status == InstanceCompleted && !isCompensationTask(task) {
+		task.Status = TaskFailed
+		task.LastError = "instance already completed"
+		task.UpdatedAt = now
+		h := []ExecutionHistory{history(HistoryInput{
+			InstanceID: instance.ID, Type: HistoryTaskFailed, Message: "实例已结束，取消执行任务",
+			State: instance.State, TaskID: task.ID, Task: task.Task, CreatedAt: now,
+		})}
+		return TaskFailed, r.store.CompleteTask(ctx, CompleteTaskRequest{Task: task, History: h})
+	}
 	handler, err := r.handler(def.Handler)
 	if err != nil {
 		return "", err
@@ -216,9 +307,9 @@ func (r *Runtime) runTask(ctx context.Context, task TaskExecution, now time.Time
 	runCtx := ctx
 	cancel := func() {}
 	if !task.TimeoutAt.IsZero() {
-		timeout := time.Until(task.TimeoutAt)
+		timeout := task.TimeoutAt.Sub(now)
 		if timeout <= 0 {
-			return r.finishTask(ctx, task, *instance, def, TaskTimedOut, nil, fmt.Errorf("task timed out"), []ExecutionHistory{start}, now)
+			return r.finishTask(ctx, machine, task, *instance, def, TaskTimedOut, nil, fmt.Errorf("task timed out"), []ExecutionHistory{start}, now)
 		}
 		runCtx, cancel = context.WithTimeout(ctx, timeout)
 	}
@@ -228,17 +319,17 @@ func (r *Runtime) runTask(ctx context.Context, task TaskExecution, now time.Time
 	if handleErr != nil {
 		status = TaskFailed
 	}
-	return r.finishTask(ctx, task, *instance, def, status, &result, handleErr, []ExecutionHistory{start}, now)
+	return r.finishTask(ctx, machine, task, *instance, def, status, &result, handleErr, []ExecutionHistory{start}, now)
 }
 
-func (r *Runtime) finishTask(ctx context.Context, task TaskExecution, instance WorkflowInstance, def TaskDefinition, status TaskStatus, result *TaskResult, taskErr error, histories []ExecutionHistory, now time.Time) (TaskStatus, error) {
+func (r *Runtime) finishTask(ctx context.Context, machine *Machine, task TaskExecution, instance WorkflowInstance, def TaskDefinition, status TaskStatus, result *TaskResult, taskErr error, histories []ExecutionHistory, now time.Time) (TaskStatus, error) {
 	task.UpdatedAt = now
 	task.Output = nil
-	outbox := []OutboxMessage{}
-	nextTasks := []TaskExecution{}
+	var outbox []OutboxMessage
+	var nextTasks []TaskExecution
 	if result != nil {
 		task.Output = cloneMap(result.Output)
-		outbox = append(outbox, result.Outbox...)
+		outbox = result.Outbox
 	}
 	if status == TaskSucceeded {
 		task.Status = TaskSucceeded
@@ -248,11 +339,7 @@ func (r *Runtime) finishTask(ctx context.Context, task TaskExecution, instance W
 			successEvent = result.Event
 		}
 		if successEvent != "" {
-			machine, err := r.machine(instance.Workflow, instance.Version)
-			if err != nil {
-				return "", err
-			}
-			payload := map[string]any{}
+			var payload map[string]any
 			if result != nil {
 				payload = result.Output
 			}
@@ -262,10 +349,13 @@ func (r *Runtime) finishTask(ctx context.Context, task TaskExecution, instance W
 			}
 			histories = append(histories, h...)
 			nextTasks = append(nextTasks, scheduled...)
-			if err := r.store.UpdateInstance(ctx, UpdateInstanceRequest{Instance: next, ExpectedRevision: instance.Revision, History: histories, Tasks: nextTasks, Outbox: outbox}); err != nil {
+			if err := r.store.UpdateInstance(ctx, UpdateInstanceRequest{
+				Instance: next, ExpectedRevision: instance.Revision, History: histories,
+				Tasks: nextTasks, Outbox: outbox, CompletedTask: &task,
+			}); err != nil {
 				return "", err
 			}
-			return TaskSucceeded, r.store.CompleteTask(ctx, CompleteTaskRequest{Task: task})
+			return TaskSucceeded, nil
 		}
 		return TaskSucceeded, r.store.CompleteTask(ctx, CompleteTaskRequest{Task: task, History: histories, Tasks: nextTasks, Outbox: outbox})
 	}
@@ -288,39 +378,41 @@ func (r *Runtime) finishTask(ctx context.Context, task TaskExecution, instance W
 	task.Status = TaskFailed
 	histories = append(histories, history(HistoryInput{InstanceID: instance.ID, Type: HistoryTaskFailed, Message: "任务最终失败", State: instance.State, TaskID: task.ID, Task: task.Task, Payload: map[string]any{"error": task.LastError}, CreatedAt: now}))
 	if def.Compensation != "" {
-		comp, scheduledHistory := r.scheduleTask(instance, def.Compensation, now)
+		comp, scheduledHistory := r.scheduleTask(machine, instance, def.Compensation, now)
+		comp.Input = map[string]any{"__compensation": true}
 		nextTasks = append(nextTasks, comp)
 		histories = append(histories, history(HistoryInput{InstanceID: instance.ID, Type: HistoryCompensation, Message: "已调度补偿任务", State: instance.State, TaskID: comp.ID, Task: comp.Task, CreatedAt: now}))
 		histories = append(histories, scheduledHistory)
 	}
 	if def.OnFailure != "" {
-		machine, err := r.machine(instance.Workflow, instance.Version)
-		if err != nil {
-			return "", err
-		}
 		next, h, scheduled, err := r.applyEvent(machine, instance, def.OnFailure, map[string]any{"error": task.LastError})
 		if err != nil {
 			return "", err
 		}
 		histories = append(histories, h...)
 		nextTasks = append(nextTasks, scheduled...)
-		if err := r.store.UpdateInstance(ctx, UpdateInstanceRequest{Instance: next, ExpectedRevision: instance.Revision, History: histories, Tasks: nextTasks, Outbox: outbox}); err != nil {
+		if err := r.store.UpdateInstance(ctx, UpdateInstanceRequest{
+			Instance: next, ExpectedRevision: instance.Revision, History: histories,
+			Tasks: nextTasks, Outbox: outbox, CompletedTask: &task,
+		}); err != nil {
 			return "", err
 		}
-		return TaskFailed, r.store.CompleteTask(ctx, CompleteTaskRequest{Task: task})
+		return TaskFailed, nil
 	}
 	return TaskFailed, r.store.CompleteTask(ctx, CompleteTaskRequest{Task: task, History: histories, Tasks: nextTasks, Outbox: outbox})
 }
 
 func (r *Runtime) applyEvent(machine *Machine, instance WorkflowInstance, event string, payload map[string]any) (WorkflowInstance, []ExecutionHistory, []TaskExecution, error) {
-	now := r.clock.Now()
-	histories := []ExecutionHistory{
-		history(HistoryInput{InstanceID: instance.ID, Type: HistorySignalReceived, Message: "收到流程事件", State: instance.State, Event: event, Payload: cloneMap(payload), CreatedAt: now}),
+	if instance.Status == InstanceCompleted || machine.States[instance.State].Terminal {
+		return WorkflowInstance{}, nil, nil, ErrInvalidTransition{State: instance.State, Event: event}
 	}
-	transition, ok := machine.Transitions[transitionKey(instance.State, event)]
+	now := r.clock.Now()
+	transition, ok := machine.transitions[transitionKey{state: instance.State, event: event}]
 	if !ok {
 		return WorkflowInstance{}, nil, nil, ErrInvalidTransition{State: instance.State, Event: event}
 	}
+	histories := make([]ExecutionHistory, 0, 4)
+	histories = append(histories, history(HistoryInput{InstanceID: instance.ID, Type: HistorySignalReceived, Message: "收到流程事件", State: instance.State, Event: event, Payload: payload, CreatedAt: now}))
 	from := instance.State
 	instance.State = transition.To
 	instance.Revision++
@@ -341,20 +433,22 @@ func (r *Runtime) applyEvent(machine *Machine, instance WorkflowInstance, event 
 
 func (r *Runtime) scheduleStateTasks(machine *Machine, instance WorkflowInstance, now time.Time) ([]TaskExecution, []ExecutionHistory) {
 	state := machine.States[instance.State]
-	var tasks []TaskExecution
-	var histories []ExecutionHistory
+	if len(state.OnEnter) == 0 {
+		return nil, nil
+	}
+	tasks := make([]TaskExecution, 0, len(state.OnEnter))
+	histories := make([]ExecutionHistory, 0, len(state.OnEnter))
 	for _, taskName := range state.OnEnter {
-		task, h := r.scheduleTask(instance, taskName, now)
+		task, h := r.scheduleTask(machine, instance, taskName, now)
 		tasks = append(tasks, task)
 		histories = append(histories, h)
 	}
 	return tasks, histories
 }
 
-func (r *Runtime) scheduleTask(instance WorkflowInstance, taskName string, now time.Time) (TaskExecution, ExecutionHistory) {
-	machine, _ := r.machine(instance.Workflow, instance.Version)
+func (r *Runtime) scheduleTask(machine *Machine, instance WorkflowInstance, taskName string, now time.Time) (TaskExecution, ExecutionHistory) {
 	def := machine.Tasks[taskName]
-	timeoutAt := time.Time{}
+	var timeoutAt time.Time
 	if def.Timeout > 0 {
 		timeoutAt = now.Add(def.Timeout)
 	}
@@ -367,25 +461,19 @@ func (r *Runtime) scheduleTask(instance WorkflowInstance, taskName string, now t
 }
 
 func (r *Runtime) machine(name string, version string) (*Machine, error) {
-	r.mu.RLock()
-	defer r.mu.RUnlock()
-	machine, ok := r.machines[machineKey(name, version)]
+	reg := r.registry.Load()
+	machine, ok := reg.machines[machineKey{name: name, version: version}]
 	if !ok {
-		return nil, ErrNotFound{Resource: "workflow", ID: machineKey(name, version)}
+		return nil, ErrNotFound{Resource: "workflow", ID: name + ":" + version}
 	}
 	return machine, nil
 }
 
 func (r *Runtime) handler(name string) (TaskHandler, error) {
-	r.mu.RLock()
-	defer r.mu.RUnlock()
-	handler, ok := r.handlers[name]
+	reg := r.registry.Load()
+	handler, ok := reg.handlers[name]
 	if !ok {
 		return nil, ErrNotFound{Resource: "handler", ID: name}
 	}
 	return handler, nil
-}
-
-func machineKey(name string, version string) string {
-	return name + ":" + version
 }
